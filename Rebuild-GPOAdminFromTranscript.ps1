@@ -95,6 +95,9 @@ param(
     # Role given to the "Users" section at VCRoot:\
     # ES: rol que se asigna a las cuentas de la sección "Users" en VCRoot:\
     [string]   $UsersRole = 'User',
+    # Per-object workflow commands, if auto-detection finds none / ES: comandos de workflow por objeto, si no se detectan solos
+    [string]   $WorkflowEnableCommand,
+    [string]   $WorkflowDisableCommand,
     [string]   $OutputFolder
 )
 
@@ -103,7 +106,19 @@ $ErrorActionPreference = 'Stop'
 $RootName = 'Version Control Root'
 $GuidRx   = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
 if (-not $OutputFolder) { $OutputFolder = Join-Path (Split-Path -Parent (Resolve-Path -LiteralPath $TranscriptPath)) 'GPOAdminRebuild' }
-New-Item -ItemType Directory -Path $OutputFolder -Force | Out-Null
+# The script's own report files are always written, even under -WhatIf
+# ES: los archivos de reporte del script se escriben siempre, incluso con -WhatIf
+New-Item -ItemType Directory -Path $OutputFolder -Force -WhatIf:$false | Out-Null
+
+# GPOADmin role objects may expose DisplayName instead of Name (Set-StrictMode fails on a missing property)
+# ES: los objetos de rol de GPOADmin pueden tener DisplayName en lugar de Name (Set-StrictMode falla si falta la propiedad)
+function Get-RoleName {
+    param($Role)
+    foreach ($p in 'Name', 'DisplayName', 'Display Name') {
+        if ($Role.PSObject.Properties[$p] -and "$($Role.$p)") { return "$($Role.$p)" }
+    }
+    return "$Role"
+}
 
 #region ---------------------------------- Parsing / Análisis ----------------------------------
 
@@ -258,20 +273,20 @@ $containers = @($containerSet.Keys | Where-Object { -not (Test-Excluded $_) } | 
 
 # Export what was parsed so it can be reviewed before anything changes
 # ES: exporta lo analizado para revisarlo antes de cambiar nada
-$gpos  | Export-Csv (Join-Path $OutputFolder 'parsed-gpos.csv')  -NoTypeInformation -Encoding UTF8
+$gpos  | Export-Csv (Join-Path $OutputFolder 'parsed-gpos.csv')  -NoTypeInformation -Encoding UTF8 -WhatIf:$false
 $roles | Select-Object Name, Description, Id, Modifiable, @{ n = 'Rights'; e = { $_.Rights -join '; ' } } |
-         Export-Csv (Join-Path $OutputFolder 'parsed-roles.csv') -NoTypeInformation -Encoding UTF8
+         Export-Csv (Join-Path $OutputFolder 'parsed-roles.csv') -NoTypeInformation -Encoding UTF8 -WhatIf:$false
 $containers | ForEach-Object { [pscustomobject]@{ Container = $_; Target = Join-VCPath $_
     GPOs = @($gpos | Where-Object RelContainer -eq $_).Count } } |
-    Export-Csv (Join-Path $OutputFolder 'parsed-containers.csv') -NoTypeInformation -Encoding UTF8
-$users | Export-Csv (Join-Path $OutputFolder 'parsed-users.csv') -NoTypeInformation -Encoding UTF8
+    Export-Csv (Join-Path $OutputFolder 'parsed-containers.csv') -NoTypeInformation -Encoding UTF8 -WhatIf:$false
+$users | Export-Csv (Join-Path $OutputFolder 'parsed-users.csv') -NoTypeInformation -Encoding UTF8 -WhatIf:$false
 
 # Only GPOs that were registered in the source and aren't in an excluded container
 # ES: solo las GPO que estaban registradas en el origen y no están en un contenedor excluido
 $toRegister = @($gpos | Where-Object { $_.Registered -and $_.RelContainer -ne $null -and -not (Test-Excluded $_.RelContainer) })
 Write-Host ("GPO blocks: {0}   registered in source: {1}   to register: {2}   containers: {3}   roles: {4} ({5} custom)" -f `
     $gpos.Count, @($gpos | Where-Object Registered).Count, $toRegister.Count, $containers.Count, $roles.Count, @($roles | Where-Object Modifiable).Count)
-Write-Host ("Users to assign the '{0}' role at the root: {1}" -f $UsersRole, (($users | ForEach-Object Name) -join ', '))
+Write-Host ("Users to assign the '{0}' role at the root: {1}" -f $UsersRole, (@($users | ForEach-Object { $_.Name }) -join ', '))
 Write-Host ("Workflow Enabled in source: True={0} False={1}" -f @($toRegister | Where-Object { $_.WorkflowEnabled -eq $true }).Count, @($toRegister | Where-Object { $_.WorkflowEnabled -eq $false }).Count)
 
 # GPOs that were mid-workflow can only come back as Available
@@ -302,9 +317,16 @@ if (-not (Get-PSDrive -Name VCRoot -ErrorAction SilentlyContinue)) {
 #   B) si existe un par de comandos Enable/Disable Workflow, se le pasa el objeto ya registrado
 $regCmd       = Get-Command Select-Register
 $wfRegParam   = @($regCmd.Parameters.Keys | Where-Object { $_ -like '*Workflow*' }) | Select-Object -First 1
-$wfCommands   = @(Get-Command -Module $gpoModule.Name | Where-Object Name -like '*Workflow*')
-$wfEnableCmd  = $wfCommands | Where-Object { $_.Name -like '*Enable*Workflow*' }  | Select-Object -First 1
-$wfDisableCmd = $wfCommands | Where-Object { $_.Name -like '*Disable*Workflow*' } | Select-Object -First 1
+$wfCommands   = @(Get-Command -Module $gpoModule.Name -CommandType Cmdlet, Function | Where-Object { $_.Name -like '*Workflow*' })
+# Only per-object action verbs count. Get-* commands (e.g. Get-EnableCustomWorkflowActions,
+# Get-DisableAllGPOWorkflow) read global settings and must never be used here.
+# Exact names can be forced with -WorkflowEnableCommand / -WorkflowDisableCommand.
+# ES: solo cuentan los verbos de acción sobre objetos. Los comandos Get-* (por ej.
+# Get-EnableCustomWorkflowActions, Get-DisableAllGPOWorkflow) leen configuraciones globales y nunca
+# se usan acá. Los nombres exactos se pueden forzar con -WorkflowEnableCommand / -WorkflowDisableCommand.
+$wfAction     = @($wfCommands | Where-Object { $_.Verb -in 'Select', 'Set', 'Enable', 'Disable' -and $_.Name -notlike '*All*' })
+$wfEnableCmd  = if ($WorkflowEnableCommand)  { Get-Command $WorkflowEnableCommand }  else { $wfAction | Where-Object { $_.Name -like '*Enable*Workflow*' }  | Select-Object -First 1 }
+$wfDisableCmd = if ($WorkflowDisableCommand) { Get-Command $WorkflowDisableCommand } else { $wfAction | Where-Object { $_.Name -like '*Disable*Workflow*' } | Select-Object -First 1 }
 
 # -Discover: writes the module's commands and syntax to discover.txt; changes nothing
 # ES: -Discover: guarda los comandos y la sintaxis del módulo en discover.txt; no modifica nada
@@ -313,18 +335,39 @@ if ($Discover) {
     & {
         $ErrorActionPreference = 'Continue'
         "== Module: $($gpoModule.Name) $($gpoModule.Version)"
-        "== Commands";               Get-Command -Module $gpoModule.Name | Sort-Object Name | ForEach-Object Name
+        "== Commands";               Get-Command -Module $gpoModule.Name | Sort-Object Name | ForEach-Object { $_.Name }
         "== Select-Register syntax"; Get-Command Select-Register -Syntax
         "== Get-Unregistered syntax";Get-Command Get-Unregistered -Syntax
         "== Add-Role syntax";        Get-Command Add-Role -Syntax
-        "== Workflow commands";      foreach ($c in $wfCommands) { Get-Command $c.Name -Syntax }
+        "== Workflow commands";      foreach ($c in $wfCommands) { "-- $($c.Name)"; Get-Command $c.Name -Syntax; (Get-Help $c.Name).Synopsis }
         "== Get-Rights";             Get-Rights | Format-List * | Out-String -Width 300
-        "== Get-Roles (names)";      Get-Roles | ForEach-Object { $_.Name }
+        "== Get-Roles";              Get-Roles | Format-List * | Out-String -Width 300
         "== New-VCAce / Set-Security syntax"; Get-Command New-VCAce -Syntax; Get-Command Set-Security -Syntax
         "== Root container security"; Get-Security -Path 'VCRoot:\' | Format-List * | Out-String -Width 300
-        "== Root/user assignment commands"; Get-Command -Module $gpoModule.Name | Where-Object Name -match 'RootContainer|User|Admin' | ForEach-Object Name
-        "== First unregistered GPO"; Get-Unregistered -GPO | Select-Object -First 1 | Format-List * | Out-String -Width 300
-    } *>&1 | Out-File $f -Width 300 -Encoding UTF8
+        "== Root/user assignment commands"; Get-Command -Module $gpoModule.Name | Where-Object { $_.Name -match 'RootContainer|User|Admin' } | ForEach-Object { $_.Name }
+        "== First unregistered GPO"; Get-Unregistered -GPO -ErrorAction SilentlyContinue | Select-Object -First 1 | Format-List * | Out-String -Width 300
+
+        # Read-only: GPO objects whose name isn't a {GUID} (e.g. replication-conflict "CNF:" copies).
+        # These are the usual cause of "Guid should contain 32 digits with 4 dashes".
+        # ES: solo lectura: objetos de GPO cuyo nombre no es un {GUID} (por ej. copias "CNF:" por conflicto
+        # de replicación). Son la causa habitual de "Guid should contain 32 digits with 4 dashes".
+        $braced = '^\{' + $GuidRx + '\}$'
+        "== AD Policies entries with a malformed name (CN=Policies,CN=System)"
+        try {
+            $polDn = 'CN=Policies,CN=System,' + ([ADSI]'LDAP://RootDSE').defaultNamingContext
+            $s = New-Object DirectoryServices.DirectorySearcher([ADSI]"LDAP://$polDn", '(objectClass=*)', [string[]]@('name', 'displayName', 'distinguishedName', 'whenCreated'))
+            $s.SearchScope = 'OneLevel'; $s.PageSize = 1000
+            $bad = @($s.FindAll() | Where-Object { "$($_.Properties['name'])" -notmatch $braced })
+            if ($bad) { $bad | ForEach-Object { "{0} | displayName={1} | created={2} | {3}" -f "$($_.Properties['name'])", "$($_.Properties['displayname'])", "$($_.Properties['whencreated'])", "$($_.Properties['distinguishedname'])" } }
+            else { '(none found)' }
+        } catch { "AD query failed: $($_.Exception.Message)" }
+        "== SYSVOL Policies folders with a malformed name"
+        try {
+            $sysvol = "\\$env:USERDNSDOMAIN\SYSVOL\$env:USERDNSDOMAIN\Policies"
+            $badDirs = @(Get-ChildItem -LiteralPath $sysvol -Directory | Where-Object { $_.Name -notmatch $braced -and $_.Name -ne 'PolicyDefinitions' })
+            if ($badDirs) { $badDirs | ForEach-Object { "{0} | modified={1}" -f $_.FullName, $_.LastWriteTime } } else { '(none found)' }
+        } catch { "SYSVOL check failed: $($_.Exception.Message)" }
+    } *>&1 | Out-File $f -Width 300 -Encoding UTF8 -WhatIf:$false
     Write-Host "Wrote $f - send it back if anything below says 'not found'."
     Write-Host ("Workflow via Select-Register parameter: {0}" -f $(if ($wfRegParam) { "-$wfRegParam" } else { 'not found' }))
     Write-Host ("Workflow enable/disable commands:       {0}" -f $(if ($wfEnableCmd -and $wfDisableCmd) { "$($wfEnableCmd.Name) / $($wfDisableCmd.Name)" } else { 'not found' }))
@@ -342,7 +385,7 @@ function Get-Guids    { param($Obj) $s = New-Object System.Collections.Generic.H
 #region ---------------------------------- Phase 1: roles / Fase 1: roles -----------------------
 
 if (-not $SkipRoles) {
-    $live = @{}; foreach ($r in @(Get-Roles)) { $live["$($r.Name)"] = $r }
+    $live = @{}; foreach ($r in @(Get-Roles)) { $live[(Get-RoleName $r)] = $r }
 
     # The transcript shows rights by display name ("Cloak / Uncloak"); Add-Role may want the
     # internal name. Build a lookup from every string on each Get-Rights item, normalised.
@@ -384,7 +427,7 @@ if (-not $SkipRoles) {
 
 if (-not $SkipUsers -and $users.Count) {
     $rootPath = 'VCRoot:\'
-    $role = @(Get-Roles) | Where-Object { "$($_.Name)" -eq $UsersRole } | Select-Object -First 1
+    $role = @(Get-Roles) | Where-Object { (Get-RoleName $_) -eq $UsersRole } | Select-Object -First 1
     if (-not $role) { Write-Result 'Users' $rootPath 'Skipped' "role '$UsersRole' not found" }
     else {
         try {
@@ -438,7 +481,33 @@ foreach ($t in $targets) {
 
 #region ---------------------------------- Phase 3 + 4: register and workflow / Fase 3 + 4: registro y workflow
 
-$unreg = @(Get-Unregistered -GPO)
+# Get-Unregistered errors out when AD holds a GPO object with a malformed GUID name (the same
+# "Guid should contain 32 digits" error Get-Diagnostics hit). Keep whatever it returns, log the
+# errors, and only stop if it returns nothing at all. -Discover lists the offending AD objects.
+# ES: Get-Unregistered falla cuando en AD hay un objeto de GPO con un GUID mal formado en el nombre
+# (el mismo error "Guid should contain 32 digits" de Get-Diagnostics). Se conserva lo que devuelva,
+# se registran los errores y solo se corta si no devuelve nada. -Discover lista los objetos de AD problemáticos.
+# Streamed into a list so results returned before a terminating error are kept
+# ES: se va cargando en una lista para no perder lo que devolvió antes de un error que corte la ejecución
+$unregList = New-Object System.Collections.Generic.List[object]
+$unregErrors = @()
+try {
+    Get-Unregistered -GPO -ErrorAction SilentlyContinue -ErrorVariable ev | ForEach-Object { $unregList.Add($_) }
+    $unregErrors += @($ev)
+}
+catch { $unregErrors += $_ }
+$unreg = @($unregList)
+foreach ($e in $unregErrors) { Write-Result 'Enumerate' 'Get-Unregistered -GPO' 'Error' "$($e.Exception.Message)" }
+if ($unregErrors) {
+    Write-Warning "Get-Unregistered reported $($unregErrors.Count) error(s) - likely malformed GPO objects in AD. Run -Discover and check the '== AD Policies entries' section."
+}
+if (-not $unreg.Count) {
+    Write-Warning 'Get-Unregistered returned no GPOs, so nothing can be registered. Fix or exclude the malformed GPO objects first (see -Discover).'
+    $report = Join-Path $OutputFolder ('rebuild-log-{0:yyyyMMdd-HHmmss}.csv' -f (Get-Date))
+    $log | Export-Csv $report -NoTypeInformation -Encoding UTF8 -WhatIf:$false
+    Write-Host "Detailed log: $report"
+    return
+}
 $guidCount = @{}; $guidsOf = @{}
 for ($n = 0; $n -lt $unreg.Count; $n++) {
     $set = Get-Guids $unreg[$n]; $guidsOf[$n] = $set
@@ -491,7 +560,7 @@ foreach ($g in $toRegister) {
 # ES: si no se encontró un método para el workflow, se listan las GPO que hay que ajustar a mano
 if ($wfTodo.Count) {
     $todo = Join-Path $OutputFolder 'workflow-todo.csv'
-    $wfTodo | Select-Object Name, Id, Target, WorkflowEnabled | Export-Csv $todo -NoTypeInformation -Encoding UTF8
+    $wfTodo | Select-Object Name, Id, Target, WorkflowEnabled | Export-Csv $todo -NoTypeInformation -Encoding UTF8 -WhatIf:$false
     Write-Warning "$($wfTodo.Count) GPOs still need Workflow Enabled set - no workflow cmdlet was found. List: $todo (run -Discover and send discover.txt)."
 }
 
@@ -502,12 +571,12 @@ if ($wfTodo.Count) {
 # (errores "Guid should contain 32 digits...").
 $left = @(for ($n = 0; $n -lt $unreg.Count; $n++) { if (-not $done.ContainsKey($n)) { $unreg[$n] } })
 if ($left) {
-    $left | Select-Object * | Export-Csv (Join-Path $OutputFolder 'still-unregistered.csv') -NoTypeInformation -Encoding UTF8
+    $left | Select-Object * | Export-Csv (Join-Path $OutputFolder 'still-unregistered.csv') -NoTypeInformation -Encoding UTF8 -WhatIf:$false
     Write-Host "$($left.Count) GPOs remain unregistered - see still-unregistered.csv"
 }
 #endregion
 
 $report = Join-Path $OutputFolder ('rebuild-log-{0:yyyyMMdd-HHmmss}.csv' -f (Get-Date))
-$log | Export-Csv $report -NoTypeInformation -Encoding UTF8
+$log | Export-Csv $report -NoTypeInformation -Encoding UTF8 -WhatIf:$false
 $log | Group-Object Phase, Result | Sort-Object Name | Format-Table Count, Name -AutoSize
 Write-Host "Detailed log: $report"
