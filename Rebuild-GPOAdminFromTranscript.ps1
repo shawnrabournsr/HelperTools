@@ -14,11 +14,12 @@
 
     Phase 0  Parse       GPO blocks under "Group Policy Object Info", roles under "Roles", accounts under "Users".
     Phase 1  Roles       Creates the custom roles (built-ins with "Modifications Allowed : False" are skipped).
-    Phase 1b Users       Adds every account in the "Users" section to the User role at VCRoot:\ (merged
-                         with the root's existing ACL, since Set-Security replaces it). -SkipUsers to skip.
+    Phase 1b Users       Adds every account in the "Users" section to GPOADmin's user list (Add-User).
+                         Accounts already listed by Get-Users are skipped. -SkipUsers to skip.
     Phase 2  Containers  Creates every container in the tree, parents first; existing ones are left alone.
     Phase 3  Register    Finds each GPO in Get-Unregistered by GUID and runs Select-Register -Container.
-    Phase 4  Workflow    Sets Workflow Enabled to the source value (method is detected at runtime; see -Discover).
+    Phase 4  Workflow    Sets workflow at registration with Select-Register -WorkflowDisabled (inverted from the
+                         source "Workflow Enabled"), with Select-WorkflowEnabled/Disabled as a fix-up.
 
     NOT recoverable from the transcript: per-container role assignments. Get-Diagnostics doesn't print
     them; they live in the -ConfigurationExport .ldf.
@@ -28,11 +29,12 @@
     ES-AR:
     Fase 0  Análisis     Lee los bloques de GPO ("Group Policy Object Info"), los roles ("Roles") y las cuentas ("Users").
     Fase 1  Roles        Crea los roles personalizados (los integrados, con "Modifications Allowed : False", se omiten).
-    Fase 1b Usuarios     Agrega cada cuenta de la sección "Users" al rol User en VCRoot:\ (se combina con la ACL
-                         existente de la raíz, porque Set-Security la reemplaza completa). Usá -SkipUsers para omitirlo.
+    Fase 1b Usuarios     Agrega cada cuenta de la sección "Users" a la lista de usuarios de GPOADmin (Add-User).
+                         Las cuentas que ya devuelve Get-Users se omiten. Usá -SkipUsers para omitirlo.
     Fase 2  Contenedores Crea todos los contenedores del árbol, primero los padres; los que ya existen no se tocan.
     Fase 3  Registro     Busca cada GPO en Get-Unregistered por GUID y ejecuta Select-Register -Container.
-    Fase 4  Workflow     Deja Workflow Enabled igual que en el origen (el método se detecta al ejecutar; ver -Discover).
+    Fase 4  Workflow     Define el workflow al registrar con Select-Register -WorkflowDisabled (invertido respecto de
+                         "Workflow Enabled" del origen); Select-WorkflowEnabled/Disabled se usan como corrección.
 
     NO se puede recuperar desde el transcript: las asignaciones de roles por contenedor. Get-Diagnostics no
     las muestra; están en el .ldf de -ConfigurationExport.
@@ -92,17 +94,23 @@ param(
     [switch]   $SkipRoles,
     [switch]   $SkipWorkflow,
     [switch]   $SkipUsers,
-    # Role given to the "Users" section at VCRoot:\
-    # ES: rol que se asigna a las cuentas de la sección "Users" en VCRoot:\
-    [string]   $UsersRole = 'User',
-    # Per-object workflow commands, if auto-detection finds none / ES: comandos de workflow por objeto, si no se detectan solos
-    [string]   $WorkflowEnableCommand,
-    [string]   $WorkflowDisableCommand,
+    # Per-object workflow commands used to fix up workflow after registration, if needed
+    # ES: comandos de workflow por objeto para corregir el estado después de registrar, si hace falta
+    [string]   $WorkflowEnableCommand  = 'Select-WorkflowEnabled',
+    [string]   $WorkflowDisableCommand = 'Select-WorkflowDisabled',
     [string]   $OutputFolder
 )
 
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
+
+# On an unhandled error, print the script line it came from (some .NET errors otherwise report "line:1 char:1")
+# ES: ante un error no controlado, muestra la línea del script donde ocurrió (algunos errores de .NET si no dicen "line:1 char:1")
+trap {
+    Write-Host "Unhandled error / Error no controlado: $($_.Exception.GetType().FullName): $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host $_.ScriptStackTrace -ForegroundColor Red
+    break
+}
 $RootName = 'Version Control Root'
 $GuidRx   = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
 if (-not $OutputFolder) { $OutputFolder = Join-Path (Split-Path -Parent (Resolve-Path -LiteralPath $TranscriptPath)) 'GPOAdminRebuild' }
@@ -286,7 +294,7 @@ $users | Export-Csv (Join-Path $OutputFolder 'parsed-users.csv') -NoTypeInformat
 $toRegister = @($gpos | Where-Object { $_.Registered -and $_.RelContainer -ne $null -and -not (Test-Excluded $_.RelContainer) })
 Write-Host ("GPO blocks: {0}   registered in source: {1}   to register: {2}   containers: {3}   roles: {4} ({5} custom)" -f `
     $gpos.Count, @($gpos | Where-Object Registered).Count, $toRegister.Count, $containers.Count, $roles.Count, @($roles | Where-Object Modifiable).Count)
-Write-Host ("Users to assign the '{0}' role at the root: {1}" -f $UsersRole, (@($users | ForEach-Object { $_.Name }) -join ', '))
+Write-Host ("GPOADmin users to add (Add-User): {0}" -f (@($users | ForEach-Object { $_.Name }) -join ', '))
 Write-Host ("Workflow Enabled in source: True={0} False={1}" -f @($toRegister | Where-Object { $_.WorkflowEnabled -eq $true }).Count, @($toRegister | Where-Object { $_.WorkflowEnabled -eq $false }).Count)
 
 # GPOs that were mid-workflow can only come back as Available
@@ -309,24 +317,47 @@ if (-not (Get-PSDrive -Name VCRoot -ErrorAction SilentlyContinue)) {
     New-PSDrive @drive | Out-Null
 }
 
-# Workflow method, detected rather than assumed:
-#   A) Select-Register has a *Workflow* parameter -> set it at registration time
-#   B) a Select-*Enable*Workflow / Select-*Disable*Workflow pair exists -> pipe the registered object to it
-# ES: el método para el workflow se detecta, no se supone:
-#   A) si Select-Register tiene un parámetro *Workflow*, se define al registrar
-#   B) si existe un par de comandos Enable/Disable Workflow, se le pasa el objeto ya registrado
-$regCmd       = Get-Command Select-Register
-$wfRegParam   = @($regCmd.Parameters.Keys | Where-Object { $_ -like '*Workflow*' }) | Select-Object -First 1
+# Workflow, as confirmed by -Discover on 5.22:
+#   Select-Register -WorkflowDisabled                         -> set at registration time. The parameter is
+#                                                                "Disabled", so the source value is INVERTED.
+#   Select-WorkflowEnabled / Select-WorkflowDisabled -VCData  -> fix-up after registration if the object disagrees.
+#   Get-*Workflow* commands (Get-DisableAllGPOWorkflow, ...) are global settings and are never used.
+# ES: workflow, según lo confirmado con -Discover en 5.22:
+#   Select-Register -WorkflowDisabled                         -> se define al registrar. El parámetro es
+#                                                                "Disabled", así que el valor del origen se INVIERTE.
+#   Select-WorkflowEnabled / Select-WorkflowDisabled -VCData  -> corrección después de registrar si el objeto no coincide.
+#   Los comandos Get-*Workflow* (Get-DisableAllGPOWorkflow, etc.) son configuraciones globales y nunca se usan.
+$regCmd     = Get-Command Select-Register
+$wfRegParam = $null
+foreach ($cand in 'WorkflowDisabled', 'WorkflowEnabled') { if ($regCmd.Parameters.ContainsKey($cand)) { $wfRegParam = $cand; break } }
 $wfCommands   = @(Get-Command -Module $gpoModule.Name -CommandType Cmdlet, Function | Where-Object { $_.Name -like '*Workflow*' })
-# Only per-object action verbs count. Get-* commands (e.g. Get-EnableCustomWorkflowActions,
-# Get-DisableAllGPOWorkflow) read global settings and must never be used here.
-# Exact names can be forced with -WorkflowEnableCommand / -WorkflowDisableCommand.
-# ES: solo cuentan los verbos de acción sobre objetos. Los comandos Get-* (por ej.
-# Get-EnableCustomWorkflowActions, Get-DisableAllGPOWorkflow) leen configuraciones globales y nunca
-# se usan acá. Los nombres exactos se pueden forzar con -WorkflowEnableCommand / -WorkflowDisableCommand.
-$wfAction     = @($wfCommands | Where-Object { $_.Verb -in 'Select', 'Set', 'Enable', 'Disable' -and $_.Name -notlike '*All*' })
-$wfEnableCmd  = if ($WorkflowEnableCommand)  { Get-Command $WorkflowEnableCommand }  else { $wfAction | Where-Object { $_.Name -like '*Enable*Workflow*' }  | Select-Object -First 1 }
-$wfDisableCmd = if ($WorkflowDisableCommand) { Get-Command $WorkflowDisableCommand } else { $wfAction | Where-Object { $_.Name -like '*Disable*Workflow*' } | Select-Object -First 1 }
+$wfEnableCmd  = Get-Command $WorkflowEnableCommand  -ErrorAction SilentlyContinue
+$wfDisableCmd = Get-Command $WorkflowDisableCommand -ErrorAction SilentlyContinue
+
+# Value to pass to Select-Register's workflow parameter so the result is "workflow = $Enabled"
+# ES: valor para el parámetro de workflow de Select-Register de modo que quede "workflow = $Enabled"
+function Get-WorkflowRegArg {
+    param([bool] $Enabled)
+    $want = if ($wfRegParam -eq 'WorkflowDisabled') { -not $Enabled } else { $Enabled }
+    if ($regCmd.Parameters[$wfRegParam].ParameterType -eq [System.Management.Automation.SwitchParameter]) {
+        return [System.Management.Automation.SwitchParameter]$want
+    }
+    return $want
+}
+
+# Workflow state of a registered object, if it exposes one ($null = unknown)
+# ES: estado de workflow de un objeto registrado, si lo expone ($null = desconocido)
+function Get-WorkflowState {
+    param($Obj)
+    if ($null -eq $Obj) { return $null }
+    foreach ($n in 'WorkflowEnabled', 'IsWorkflowEnabled') {
+        if ($Obj.PSObject.Properties[$n]) { try { return [bool]$Obj.$n } catch { } }
+    }
+    foreach ($n in 'WorkflowDisabled', 'IsWorkflowDisabled') {
+        if ($Obj.PSObject.Properties[$n]) { try { return (-not [bool]$Obj.$n) } catch { } }
+    }
+    return $null
+}
 
 # -Discover: writes the module's commands and syntax to discover.txt; changes nothing
 # ES: -Discover: guarda los comandos y la sintaxis del módulo en discover.txt; no modifica nada
@@ -339,6 +370,9 @@ if ($Discover) {
         "== Select-Register syntax"; Get-Command Select-Register -Syntax
         "== Get-Unregistered syntax";Get-Command Get-Unregistered -Syntax
         "== Add-Role syntax";        Get-Command Add-Role -Syntax
+        "== Add-User / Get-Users";   Get-Command Add-User -Syntax; Get-Users | Format-List * | Out-String -Width 300
+        "== Root container assignment"; Get-Command Add-RootContainerAssignment -Syntax; Get-RootContainerAssignment | Format-List * | Out-String -Width 300
+        "== Select-WorkflowEnabled / Select-WorkflowDisabled syntax"; Get-Command Select-WorkflowEnabled -Syntax; Get-Command Select-WorkflowDisabled -Syntax
         "== Workflow commands";      foreach ($c in $wfCommands) { "-- $($c.Name)"; Get-Command $c.Name -Syntax; (Get-Help $c.Name).Synopsis }
         "== Get-Rights";             Get-Rights | Format-List * | Out-String -Width 300
         "== Get-Roles";              Get-Roles | Format-List * | Out-String -Width 300
@@ -370,16 +404,21 @@ if ($Discover) {
     } *>&1 | Out-File $f -Width 300 -Encoding UTF8 -WhatIf:$false
     Write-Host "Wrote $f - send it back if anything below says 'not found'."
     Write-Host ("Workflow via Select-Register parameter: {0}" -f $(if ($wfRegParam) { "-$wfRegParam" } else { 'not found' }))
-    Write-Host ("Workflow enable/disable commands:       {0}" -f $(if ($wfEnableCmd -and $wfDisableCmd) { "$($wfEnableCmd.Name) / $($wfDisableCmd.Name)" } else { 'not found' }))
+    Write-Host ("Workflow fix-up commands:               {0}" -f $(if ($wfEnableCmd -and $wfDisableCmd) { "$($wfEnableCmd.Name) / $($wfDisableCmd.Name)" } else { 'not found' }))
+    Write-Host ("Add-User available:                     {0}" -f [bool](Get-Command Add-User -ErrorAction SilentlyContinue))
     return
 }
 
 $log = New-Object System.Collections.Generic.List[object]
-function Write-Result { param($Phase, $Target, $Result, $Detail) $log.Add([pscustomobject]@{ Phase = $Phase; Target = $Target; Result = $Result; Detail = $Detail }) }
+function Write-Result {
+    param($Phase, $Target, $Result, $Detail)
+    $log.Add([pscustomobject]@{ Phase = $Phase; Target = $Target; Result = $Result; Detail = $Detail })
+    # Show problems right away (except per-GPO registration, which can be hundreds of lines)
+    # ES: muestra los problemas en el momento (salvo el registro por GPO, que pueden ser cientos de líneas)
+    if ($Result -in 'Skipped', 'Error' -and $Phase -ne 'Register') { Write-Warning "[$Phase] $Target - $Result - $Detail" }
+}
 function Test-VCItem  { param([string] $Path) try { [bool](Get-Item -Path $Path -ErrorAction Stop) } catch { $false } }
-function Get-Guids    { param($Obj) $s = New-Object System.Collections.Generic.HashSet[string]
-    foreach ($p in $Obj.PSObject.Properties) { try { foreach ($m in [regex]::Matches("$($p.Value)", $GuidRx)) { [void]$s.Add($m.Value.ToLower()) } } catch {} }
-    , $s }
+
 #endregion
 
 #region ---------------------------------- Phase 1: roles / Fase 1: roles -----------------------
@@ -412,8 +451,15 @@ if (-not $SkipRoles) {
         # A role is never created with missing rights
         # ES: nunca se crea un rol con permisos faltantes
         if ($missing) { Write-Result 'Role' $role.Name 'Skipped' ("rights not recognised by Get-Rights: " + ($missing -join ', ')); continue }
+        # Two transcript rights collapsing onto one Get-Rights value means the lookup is wrong; don't guess
+        # ES: si dos permisos del transcript terminan en el mismo valor de Get-Rights, la tabla está mal; no se adivina
+        $distinct = @($mapped | Select-Object -Unique)
+        if ($distinct.Count -ne $role.Rights.Count) {
+            Write-Result 'Role' $role.Name 'Skipped' ("rights did not map one-to-one (" + $role.Rights.Count + " in transcript -> " + $distinct.Count + " distinct): " + ($mapped -join ', '))
+            continue
+        }
         try {
-            if ($PSCmdlet.ShouldProcess($role.Name, "Add-Role ($($mapped.Count) rights)")) {
+            if ($PSCmdlet.ShouldProcess($role.Name, "Add-Role ($($mapped.Count) rights: $($mapped -join ', '))")) {
                 $desc = if ("$($role.Description)".Trim()) { $role.Description } else { $role.Name }
                 Add-Role $role.Name $desc $mapped | Out-Null
                 Write-Result 'Role' $role.Name 'Created' ($mapped -join ', ')
@@ -423,34 +469,37 @@ if (-not $SkipRoles) {
 }
 #endregion
 
-#region ---------------------------------- Phase 1b: Users role at the root / Fase 1b: rol User en la raíz
+#region ---------------------------------- Phase 1b: GPOADmin users / Fase 1b: usuarios de GPOADmin
 
+# The "Users" section of Get-Diagnostics is GPOADmin's user list (Get-Users / Add-User), not a role
+# assignment on the root, so it is restored with Add-User. Accounts already in Get-Users are skipped.
+# ES: la sección "Users" de Get-Diagnostics es la lista de usuarios de GPOADmin (Get-Users / Add-User), no
+# una asignación de rol en la raíz, así que se restaura con Add-User. Las cuentas que ya están en Get-Users se omiten.
 if (-not $SkipUsers -and $users.Count) {
-    $rootPath = 'VCRoot:\'
-    $role = @(Get-Roles) | Where-Object { (Get-RoleName $_) -eq $UsersRole } | Select-Object -First 1
-    if (-not $role) { Write-Result 'Users' $rootPath 'Skipped' "role '$UsersRole' not found" }
+    if (-not (Get-Command Add-User -ErrorAction SilentlyContinue)) {
+        Write-Result 'Users' 'Add-User' 'Skipped' 'Add-User is not available in this GPOADmin module'
+    }
     else {
+        $currentText = @()
         try {
-            # Set-Security replaces the whole ACL, so start from what is already there
-            # ES: Set-Security reemplaza la ACL completa, así que se parte de lo que ya existe
-            $existing = @(Get-Security -Path $rootPath)
-            $flat = @($existing | ForEach-Object { ($_.PSObject.Properties | ForEach-Object { "$($_.Value)" }) -join '|' })
-            $roleRx = [regex]::Escape($UsersRole)
-            $new = @()
-            foreach ($u in $users) {
-                # Skip accounts that already have the role at the root (safe to re-run)
-                # ES: se omiten las cuentas que ya tienen el rol en la raíz (se puede volver a ejecutar sin problema)
-                $who = [regex]::Escape($u.Name); $sid = if ($u.Sid) { [regex]::Escape($u.Sid) } else { '^$' }
-                $already = @($flat | Where-Object { ($_ -match $who -or $_ -match $sid) -and $_ -match "(^|\|)$roleRx(\||$)" })
-                if ($already) { Write-Result 'Users' $u.Name 'Exists' "already has $UsersRole at root"; continue }
-                try   { $new += New-VCAce $u.Name $role }
-                catch { Write-Result 'Users' $u.Name 'Error' "New-VCAce: $($_.Exception.Message)" }
-            }
-            if ($new.Count -and $PSCmdlet.ShouldProcess($rootPath, "Set-Security: keep $($existing.Count) ACEs, add $($new.Count) $UsersRole ACEs")) {
-                Set-Security -Path $rootPath -Acl ($existing + $new) | Out-Null
-                foreach ($u in $users) { if (-not ($log | Where-Object { $_.Phase -eq 'Users' -and $_.Target -eq $u.Name })) { Write-Result 'Users' $u.Name 'Assigned' "$UsersRole at $rootPath" } }
-            }
-        } catch { Write-Result 'Users' $rootPath 'Error' $_.Exception.Message }
+            $currentText = @(Get-Users | ForEach-Object {
+                $o = $_
+                @($o.PSObject.Properties | ForEach-Object { try { [string]$_.Value } catch { '' } }) -join '|'
+            })
+        } catch { Write-Result 'Users' 'Get-Users' 'Error' $_.Exception.Message }
+
+        foreach ($u in $users) {
+            $nameRx = [regex]::Escape($u.Name)
+            $sidRx  = if ($u.Sid) { [regex]::Escape($u.Sid) } else { $null }
+            $hit = @($currentText | Where-Object { $_ -match "(^|\|)$nameRx(\||$)" -or ($sidRx -and $_ -match $sidRx) })
+            if ($hit) { Write-Result 'Users' $u.Name 'Exists' 'already a GPOADmin user'; continue }
+            try {
+                if ($PSCmdlet.ShouldProcess($u.Name, 'Add-User')) {
+                    Add-User $u.Name | Out-Null
+                    Write-Result 'Users' $u.Name 'Added' "$($u.Type) $($u.Sid)"
+                }
+            } catch { Write-Result 'Users' $u.Name 'Error' $_.Exception.Message }
+        }
     }
 }
 #endregion
@@ -489,15 +538,19 @@ foreach ($t in $targets) {
 # se registran los errores y solo se corta si no devuelve nada. -Discover lista los objetos de AD problemáticos.
 # Streamed into a list so results returned before a terminating error are kept
 # ES: se va cargando en una lista para no perder lo que devolvió antes de un error que corte la ejecución
-$unregList = New-Object System.Collections.Generic.List[object]
-$unregErrors = @()
+# Non-terminating errors are read back from $Error rather than -ErrorVariable.
+# ES: los errores no terminantes se leen de $Error en lugar de usar -ErrorVariable.
+$unregList   = New-Object System.Collections.Generic.List[object]
+$unregErrors = New-Object System.Collections.Generic.List[object]
+$errBefore   = $Error.Count
 try {
-    Get-Unregistered -GPO -ErrorAction SilentlyContinue -ErrorVariable ev | ForEach-Object { $unregList.Add($_) }
-    $unregErrors += @($ev)
+    Get-Unregistered -GPO -ErrorAction SilentlyContinue | ForEach-Object { [void]$unregList.Add($_) }
 }
-catch { $unregErrors += $_ }
-$unreg = @($unregList)
-foreach ($e in $unregErrors) { Write-Result 'Enumerate' 'Get-Unregistered -GPO' 'Error' "$($e.Exception.Message)" }
+catch { [void]$unregErrors.Add($_) }
+$newErrors = $Error.Count - $errBefore
+for ($n = $newErrors - 1; $n -ge 0; $n--) { if ($unregErrors -notcontains $Error[$n]) { [void]$unregErrors.Add($Error[$n]) } }
+$unreg = $unregList.ToArray()
+foreach ($e in $unregErrors) { Write-Result 'Enumerate' 'Get-Unregistered -GPO' 'Error' ([string]$e) }
 if ($unregErrors) {
     Write-Warning "Get-Unregistered reported $($unregErrors.Count) error(s) - likely malformed GPO objects in AD. Run -Discover and check the '== AD Policies entries' section."
 }
@@ -508,18 +561,25 @@ if (-not $unreg.Count) {
     Write-Host "Detailed log: $report"
     return
 }
-$guidCount = @{}; $guidsOf = @{}
+# Match on the unregistered object's Id (the property -Discover showed); fall back to the GUID in ADPath.
+# Matching is by GUID, never by name: some names repeat inside the same container.
+# ES: se busca por el Id del objeto sin registrar (la propiedad que mostró -Discover); si no, por el GUID de ADPath.
+# Siempre por GUID, nunca por nombre: hay nombres repetidos dentro del mismo contenedor.
+$index = @{}; $dupIds = @{}
 for ($n = 0; $n -lt $unreg.Count; $n++) {
-    $set = Get-Guids $unreg[$n]; $guidsOf[$n] = $set
-    foreach ($x in $set) { $guidCount[$x] = 1 + [int]$guidCount[$x] }
+    $id = $null
+    try { $id = ([string]$unreg[$n].Id).Trim('{', '}', ' ').ToLower() } catch { }
+    if (-not $id -or $id -notmatch "^$GuidRx$") {
+        $id = $null
+        try { if ([string]$unreg[$n].ADPath -match $GuidRx) { $id = $Matches[0].ToLower() } } catch { }
+    }
+    if (-not $id) { continue }
+    if ($index.ContainsKey($id)) { $dupIds[$id] = $true } else { $index[$id] = $n }
 }
-# Only index GUIDs unique to one object (drops shared ones like the all-zero WMI filter id).
-# GPOs are matched by GUID, not by name, because some names repeat inside the same container.
-# ES: solo se indexan los GUID que pertenecen a un único objeto (se descartan los compartidos, como el
-# id de filtro WMI en ceros). Las GPO se buscan por GUID y no por nombre, porque hay nombres repetidos
-# dentro del mismo contenedor.
-$index = @{}
-for ($n = 0; $n -lt $unreg.Count; $n++) { foreach ($x in $guidsOf[$n]) { if ($guidCount[$x] -eq 1) { $index[$x] = $n } } }
+foreach ($d in @($dupIds.Keys)) {
+    $index.Remove($d)
+    Write-Result 'Enumerate' $d 'Skipped' 'same GPO Id returned more than once by Get-Unregistered - not registered'
+}
 $done = @{}
 Write-Host "$($unreg.Count) unregistered GPOs found in the domain."
 
@@ -533,25 +593,31 @@ foreach ($g in $toRegister) {
         continue
     }
     $p = @{ Container = $g.Target }
-    if ($wfRegParam -and -not $SkipWorkflow -and $null -ne $g.WorkflowEnabled) { $p[$wfRegParam] = $g.WorkflowEnabled }
+    $wfNote = ''
+    if ($wfRegParam -and -not $SkipWorkflow -and $null -ne $g.WorkflowEnabled) {
+        $p[$wfRegParam] = Get-WorkflowRegArg $g.WorkflowEnabled
+        $wfNote = " -$($wfRegParam):`$$([bool]$p[$wfRegParam])"
+    }
     try {
-        if (-not $PSCmdlet.ShouldProcess("$label -> $($g.Target)", 'Select-Register')) { continue }
+        if (-not $PSCmdlet.ShouldProcess("$label -> $($g.Target)$wfNote", 'Select-Register')) { continue }
         $reg = $vc | Select-Register @p
         $done[$index[$g.Id]] = $true
-        Write-Result 'Register' $label 'Registered' $g.Target
+        Write-Result 'Register' $label 'Registered' "$($g.Target)$wfNote"
     } catch { Write-Result 'Register' $label 'Error' $_.Exception.Message; continue }
 
-    # Workflow: only change it when the registered object differs from the source
-    # ES: workflow: solo se cambia si el objeto registrado no coincide con el origen
-    if ($SkipWorkflow -or $null -eq $g.WorkflowEnabled -or $wfRegParam) { continue }
-    $current = $null
-    if ($reg -and $reg.PSObject.Properties['WorkflowEnabled']) { $current = [bool]$reg.WorkflowEnabled }
-    if ($null -ne $current -and $current -eq $g.WorkflowEnabled) { continue }
+    # Workflow fix-up: only when the registered object reports a different state, or when
+    # Select-Register had no workflow parameter at all.
+    # ES: corrección de workflow: solo si el objeto registrado informa otro estado, o si
+    # Select-Register no tenía ningún parámetro de workflow.
+    if ($SkipWorkflow -or $null -eq $g.WorkflowEnabled) { continue }
+    $current = Get-WorkflowState $reg
+    if ($null -ne $current) { if ($current -eq $g.WorkflowEnabled) { continue } }
+    elseif ($wfRegParam) { continue }
 
     $cmd = if ($g.WorkflowEnabled) { $wfEnableCmd } else { $wfDisableCmd }
     if (-not $cmd -or -not $reg) { $wfTodo.Add($g); continue }
     try {
-        $reg | & $cmd.Name | Out-Null
+        if ($cmd.Parameters.ContainsKey('VCData')) { & $cmd.Name -VCData $reg | Out-Null } else { $reg | & $cmd.Name | Out-Null }
         Write-Result 'Workflow' $label 'Set' "WorkflowEnabled=$($g.WorkflowEnabled) via $($cmd.Name)"
     } catch { Write-Result 'Workflow' $label 'Error' $_.Exception.Message; $wfTodo.Add($g) }
 }
@@ -561,7 +627,7 @@ foreach ($g in $toRegister) {
 if ($wfTodo.Count) {
     $todo = Join-Path $OutputFolder 'workflow-todo.csv'
     $wfTodo | Select-Object Name, Id, Target, WorkflowEnabled | Export-Csv $todo -NoTypeInformation -Encoding UTF8 -WhatIf:$false
-    Write-Warning "$($wfTodo.Count) GPOs still need Workflow Enabled set - no workflow cmdlet was found. List: $todo (run -Discover and send discover.txt)."
+    Write-Warning "$($wfTodo.Count) GPOs still need Workflow Enabled set by hand. List: $todo"
 }
 
 # Anything still unregistered: includes GPOs that were unregistered in the source, excluded containers,
@@ -571,7 +637,7 @@ if ($wfTodo.Count) {
 # (errores "Guid should contain 32 digits...").
 $left = @(for ($n = 0; $n -lt $unreg.Count; $n++) { if (-not $done.ContainsKey($n)) { $unreg[$n] } })
 if ($left) {
-    $left | Select-Object * | Export-Csv (Join-Path $OutputFolder 'still-unregistered.csv') -NoTypeInformation -Encoding UTF8 -WhatIf:$false
+    $left | Select-Object Name, Id, ADPath, DomainName | Export-Csv (Join-Path $OutputFolder 'still-unregistered.csv') -NoTypeInformation -Encoding UTF8 -WhatIf:$false
     Write-Host "$($left.Count) GPOs remain unregistered - see still-unregistered.csv"
 }
 #endregion
