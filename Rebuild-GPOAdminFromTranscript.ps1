@@ -9,7 +9,7 @@
     GPO en su contenedor original (por GUID) y restaura el estado de Workflow Enabled.
 
 .DESCRIPTION
-    Written against the 5.22 Get-Diagnostics transcript format (tab-indented sections, each
+    Tested against Get-Diagnostics transcripts from 5.13 (old server) and 5.22 (same format: tab-indented sections, each
     header followed by a row of dashes, "Key : Value" properties one tab deeper than the header).
 
     Phase 0  Parse       GPO blocks under "Group Policy Object Info", roles under "Roles", accounts under "Users".
@@ -96,6 +96,15 @@ param(
     [switch]   $SkipUsers,
     # Per-object workflow commands used to fix up workflow after registration, if needed
     # ES: comandos de workflow por objeto para corregir el estado después de registrar, si hace falta
+    # Create roles with exactly the transcript's rights (skip the 5.13 -> 5.22 rename / Modify Link Properties rules)
+    # ES: crea los roles con los permisos exactos del transcript (sin las reglas de 5.13 a 5.22)
+    [switch]   $NoRightsUpgrade,
+    # Register at most this many GPOs (0 = all). Use 1-2 for a first test, then re-run; already-registered GPOs are skipped.
+    # ES: registra como máximo esta cantidad de GPO (0 = todas). Usá 1 o 2 para probar y después volvé a ejecutar; las ya registradas se omiten.
+    [int]      $MaxRegister = 0,
+    # Comment recorded in GPOADmin history for each registration ('' = none)
+    # ES: comentario que queda en el historial de GPOADmin por cada registro ('' = ninguno)
+    [string]   $RegisterComment = 'Restored from Get-Diagnostics transcript (GPOADmin rebuild)',
     [string]   $WorkflowEnableCommand  = 'Select-WorkflowEnabled',
     [string]   $WorkflowDisableCommand = 'Select-WorkflowDisabled',
     [string]   $OutputFolder
@@ -438,13 +447,75 @@ if (-not $SkipRoles) {
         foreach ($p in $r.PSObject.Properties) { if ($p.Value -is [string] -and $p.Value) { $rightMap[(& $norm $p.Value)] = $canonical } }
     }
 
+    # Name-independent mapping: Get-Diagnostics on 5.22 prints the System Administrator role's rights
+    # in this order, and the live System Administrator role holds every right in the same order, so
+    # pairing them by position maps each display name to its internal name. It is only used when the
+    # counts match and every pair whose names already agree sits at the same position.
+    # ES: mapeo que no depende del nombre: Get-Diagnostics en 5.22 muestra los permisos del rol System
+    # Administrator en este orden, y el rol System Administrator del servidor tiene todos los permisos en
+    # el mismo orden, así que al emparejarlos por posición cada nombre visible queda asociado a su nombre
+    # interno. Solo se usa si las cantidades coinciden y cada par cuyos nombres ya coinciden está en la misma posición.
+    $SystemAdminDisplayRights522 = @(
+        'Deploy', 'Create', 'Edit', 'Delete', 'Undo Check-out', 'Export', 'Register', 'Unregister',
+        'Compliance Action', 'Delegate Security', 'Cloak / Uncloak', 'View Cloaked', 'Lock / Unlock',
+        'Enable / Disable Workflow', 'Create Subcontainers', 'Delete Container', 'Rename Container',
+        'Delegate Container Security', 'Label', 'Read', 'Modify Approval Workflow',
+        'Block Inheritance for SOM links', 'Link', 'Modify Protected Settings Assignments',
+        'Modify Protected Settings Exclusions', 'Block Protected Settings Inheritance',
+        'Export Group Policy Objects as Protected Settings Policies', 'Modify Protected Settings',
+        'Modify Managed By', 'Modify Keywords', 'Synchronize', 'Modify System-provided Security',
+        'Modify Security Filter', 'Delete links outside of workflow', 'Run Reports', 'Run Contextual Reports',
+        'Edit Lineage', 'Set Remediation Rules', 'Set Notifications', 'Move', 'Unregister and Remove History',
+        'Enable / Disable Approvals', 'Modify Change Window', 'Block Notification Inheritance',
+        'Modify Intune Assignments', 'Modify Link Properties', 'Request Approval', 'Reject Changes',
+        'List Folders', 'Link Containers', 'Modify Protected Settings Baseline Assignments', 'Assign Keywords',
+        'Attest', 'Request Attestation'
+    )
+    $sa = $live['System Administrator']
+    if ($sa -and $sa.PSObject.Properties['Rights']) {
+        $internal = @($sa.Rights | ForEach-Object { "$_" })
+        # A [Flags] enum prints as one "A, B, C" string / ES: un enum [Flags] se muestra como un solo texto "A, B, C"
+        if ($internal.Count -eq 1 -and $internal[0] -like '*, *') { $internal = @($internal[0] -split ',\s*') }
+        if ($internal.Count -eq $SystemAdminDisplayRights522.Count) {
+            $aligned = $true; $exact = 0
+            for ($n = 0; $n -lt $internal.Count; $n++) {
+                $d = & $norm $SystemAdminDisplayRights522[$n]
+                if ($d -eq (& $norm $internal[$n])) { $exact++ }
+                elseif ($rightMap.ContainsKey($d) -and $rightMap[$d] -ne $internal[$n]) { $aligned = $false }
+            }
+            # Internal names are CamelCase ("BlockInheritance"), so only some names match exactly; the
+            # alignment test above is the real guard, and 10 exact matches proves the lists line up.
+            # ES: los nombres internos van en CamelCase ("BlockInheritance"), así que solo algunos coinciden
+            # exacto; la verificación de alineación es el control real, y 10 coincidencias prueban que las listas coinciden.
+            if ($aligned -and $exact -ge 10) {
+                for ($n = 0; $n -lt $internal.Count; $n++) { $rightMap[(& $norm $SystemAdminDisplayRights522[$n])] = $internal[$n] }
+            }
+            else { Write-Warning "System Administrator rights didn't line up with the 5.22 list ($exact exact matches, aligned=$aligned); using name matching only." }
+        }
+        else { Write-Warning "System Administrator has $($internal.Count) rights (5.22 list has $($SystemAdminDisplayRights522.Count)); using name matching only." }
+    }
+
     foreach ($role in $roles) {
         # Built-in roles and roles that already exist are left alone
         # ES: los roles integrados y los que ya existen no se modifican
         if (-not $role.Modifiable) { Write-Result 'Role' $role.Name 'Skipped' 'built-in role'; continue }
         if ($live.ContainsKey($role.Name)) { Write-Result 'Role' $role.Name 'Exists' 'left unchanged'; continue }
-        $mapped = @(); $missing = @()
+
+        # 5.13 -> 5.22 rights changes, as the 5.22 upgrade applied them (seen on GPO_Editor and Link):
+        #   "Modify Native Security" was renamed "Modify System-provided Security"
+        #   "Modify Link Properties" was split out of "Link" and granted to every role that had "Link"
+        # ES: cambios de permisos de 5.13 a 5.22, tal como los aplicó la actualización a 5.22 (visto en GPO_Editor y Link):
+        #   "Modify Native Security" pasó a llamarse "Modify System-provided Security"
+        #   "Modify Link Properties" se separó de "Link" y se otorgó a todos los roles que tenían "Link"
+        $rightsToGrant = New-Object System.Collections.Generic.List[string]
         foreach ($rt in $role.Rights) {
+            $x = if (-not $NoRightsUpgrade -and $rt -eq 'Modify Native Security') { 'Modify System-provided Security' } else { $rt }
+            if (-not $rightsToGrant.Contains($x)) { $rightsToGrant.Add($x) }
+        }
+        if (-not $NoRightsUpgrade -and $rightsToGrant.Contains('Link') -and -not $rightsToGrant.Contains('Modify Link Properties')) { $rightsToGrant.Add('Modify Link Properties') }
+
+        $mapped = @(); $missing = @()
+        foreach ($rt in $rightsToGrant) {
             $key = & $norm $rt
             if ($rightMap.ContainsKey($key)) { $mapped += $rightMap[$key] } else { $missing += $rt }
         }
@@ -454,8 +525,8 @@ if (-not $SkipRoles) {
         # Two transcript rights collapsing onto one Get-Rights value means the lookup is wrong; don't guess
         # ES: si dos permisos del transcript terminan en el mismo valor de Get-Rights, la tabla está mal; no se adivina
         $distinct = @($mapped | Select-Object -Unique)
-        if ($distinct.Count -ne $role.Rights.Count) {
-            Write-Result 'Role' $role.Name 'Skipped' ("rights did not map one-to-one (" + $role.Rights.Count + " in transcript -> " + $distinct.Count + " distinct): " + ($mapped -join ', '))
+        if ($distinct.Count -ne $rightsToGrant.Count) {
+            Write-Result 'Role' $role.Name 'Skipped' ("rights did not map one-to-one (" + $rightsToGrant.Count + " requested -> " + $distinct.Count + " distinct): " + ($mapped -join ', '))
             continue
         }
         try {
@@ -584,7 +655,9 @@ $done = @{}
 Write-Host "$($unreg.Count) unregistered GPOs found in the domain."
 
 $wfTodo = New-Object System.Collections.Generic.List[object]
+$attempted = 0
 foreach ($g in $toRegister) {
+    if ($MaxRegister -gt 0 -and $attempted -ge $MaxRegister) { break }
     $label = "$($g.Name) {$($g.Id)}"
     $vc = $null
     if ($index.ContainsKey($g.Id)) { $vc = $unreg[$index[$g.Id]] }
@@ -593,12 +666,14 @@ foreach ($g in $toRegister) {
         continue
     }
     $p = @{ Container = $g.Target }
+    if ($RegisterComment) { $p['Comment'] = $RegisterComment }
     $wfNote = ''
     if ($wfRegParam -and -not $SkipWorkflow -and $null -ne $g.WorkflowEnabled) {
         $p[$wfRegParam] = Get-WorkflowRegArg $g.WorkflowEnabled
         $wfNote = " -$($wfRegParam):`$$([bool]$p[$wfRegParam])"
     }
     try {
+        $attempted++
         if (-not $PSCmdlet.ShouldProcess("$label -> $($g.Target)$wfNote", 'Select-Register')) { continue }
         $reg = $vc | Select-Register @p
         $done[$index[$g.Id]] = $true
